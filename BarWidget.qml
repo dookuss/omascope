@@ -45,8 +45,8 @@ Ui.BarWidget {
     return strings.tn("tooltip.folders", summaryCount).arg(Commons.I18n.formatNumber(summaryCount))
   }
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
 
   Component.onCompleted: refreshSummary()
 
@@ -82,6 +82,8 @@ Ui.BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
+    fixedWidth: root.vertical ? root.barSize : -1
+    fixedHeight: root.vertical ? -1 : root.barSize
     active: root.summaryReady && root.summaryError
     dimmed: root.summaryReady && !root.summaryError && root.summaryExplicit && root.summaryCount === 0
     text: "󰍉"
