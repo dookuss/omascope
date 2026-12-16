@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Keep stdout exclusively for MCP; an SSH caller gets the same stdio transport.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+venv_python="$HOME/.local/share/omascope/venv/bin/python"
+python=${OMASCOPE_PYTHON:-}
+if [[ -z $python ]]; then
+  if [[ -x $venv_python ]]; then python=$venv_python; else python=python3; fi
+elif [[ $python == */* && $python != /* ]]; then
+  printf 'OMASCOPE_PYTHON must be an absolute path or a command on PATH.\n' >&2
+  exit 2
+fi
+cd -- "$repo"
+exec "$python" -B -m omascope "$@"

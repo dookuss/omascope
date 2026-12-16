@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.dookuss.omascope",
+  "name": "OmaScope",
+  "version": "1.0.0",
+  "author": "Dookus",
+  "description": "Live repo & tool permission bar for safe, read-only Code Mode MCP access to your Omarchy PC.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "OmaScope",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
