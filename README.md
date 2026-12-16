@@ -7,6 +7,8 @@
 [![Zero Daemons](https://img.shields.io/badge/Daemons-0-brightgreen)](#security--isolation)
 [![Sandbox](https://img.shields.io/badge/Sandbox-QuickJS--NG%20%2B%20libseccomp-blue)](#security--isolation)
 
+![OmaScope preview](preview.png)
+
 ---
 
 ## Why OmaScope vs. native Omarchy search?
