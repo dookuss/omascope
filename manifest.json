@@ -4,6 +4,7 @@
   "name": "OmaScope",
   "version": "1.0.0",
   "author": "Dookus",
+  "license": "MIT",
   "description": "Live repo & tool permission bar for safe, read-only Code Mode MCP access to your Omarchy PC.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
