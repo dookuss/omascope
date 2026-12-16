@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import resource
 import selectors
 import shutil
 import stat
@@ -440,24 +441,53 @@ def _walk(policy, roots, *, file_filter=None):
             policy.budget.truncated = True
 
 
-def _exec(argv, budget, *, stdin: int | IO[bytes] = subprocess.DEVNULL, cwd=None, ok=(0,)) -> bytes:
+def _apply_rlimits(rlimits: dict[int, int] | None):
+    merged = {resource.RLIMIT_CORE: 0}
+    if rlimits:
+        merged.update(rlimits)
+
+    def _apply():
+        for res, limit in merged.items():
+            cur_soft, cur_hard = resource.getrlimit(res)
+            hard = limit if cur_hard == resource.RLIM_INFINITY else min(limit, cur_hard)
+            soft = hard if cur_soft == resource.RLIM_INFINITY else min(hard, cur_soft)
+            resource.setrlimit(res, (soft, hard))
+
+    return _apply
+
+
+def _exec(argv, budget, *, stdin: int | IO[bytes] = subprocess.DEVNULL, cwd=None, ok=(0,),
+          max_bytes: int | None = None, rlimits: dict[int, int] | None = None,
+          extra_env: dict[str, str] | None = None) -> bytes:
     budget.remaining()
+    if max_bytes is not None and max_bytes <= 0:
+        raise _Stop
+    env = {'LANG': 'C.UTF-8'}
+    if extra_env:
+        env.update(extra_env)
     try:
         # No shell, inherited ripgrep config, user ignore rules, or stderr disclosure.
         with subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              cwd=cwd, env={'LANG': 'C.UTF-8'}) as child:
+                              cwd=cwd, env=env, preexec_fn=_apply_rlimits(rlimits)) as child:
             try:
                 assert child.stdout is not None
                 output = bytearray()
                 with selectors.DefaultSelector() as selector:
                     selector.register(child.stdout, selectors.EVENT_READ)
                     while selector.select(budget.remaining()):
-                        remaining = CHILD_BYTES - budget.child_bytes
-                        data = os.read(child.stdout.fileno(), min(64 * 1024, remaining + 1))
+                        remaining = (
+                            (CHILD_BYTES - budget.child_bytes)
+                            if max_bytes is None
+                            else (max_bytes - len(output))
+                        )
+                        data = os.read(child.stdout.fileno(), min(64 * 1024, max(0, remaining) + 1))
                         if not data:
                             break
-                        budget.child_bytes += len(data)
-                        if budget.child_bytes > CHILD_BYTES:
+                        if max_bytes is None:
+                            budget.child_bytes += len(data)
+                            if budget.child_bytes > CHILD_BYTES:
+                                raise _Stop
+                        elif len(output) + len(data) > max_bytes:
                             raise _Stop
                         output.extend(data)
                     else:

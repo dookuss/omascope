@@ -493,6 +493,84 @@ class BackendTest(unittest.TestCase):
         self.error(b.call('serviceLogs', {'unit': '--bad-flag'}), 'invalid_argument')
         self.error(b.call('readClipboard', {}), 'disabled')
 
+    def test_pdf_ocr_bounds_dimensions_memory_and_temp_storage(self):
+        import resource
+        from omascope import _doc
+
+        # Direct _exec enforcement: RLIMIT_FSIZE=0 blocks temporary file writes and max_bytes caps stdout.
+        tmp_probe = self.base / 'blocked-write.bin'
+        with self.assertRaises(b._RequestError):
+            b._exec(
+                [sys.executable, '-c',
+                 f'import os; fd = os.open({str(tmp_probe)!r}, os.O_CREAT | os.O_WRONLY, 0o600); os.write(fd, b"x" * 16)'],
+                b._Budget(),
+                rlimits={resource.RLIMIT_FSIZE: 0},
+            )
+        self.assertEqual(tmp_probe.stat().st_size if tmp_probe.exists() else 0, 0)
+        with self.assertRaises(b._Stop):
+            b._exec(
+                [sys.executable, '-c', 'import os; os.write(1, b"x" * 2048)'],
+                b._Budget(),
+                max_bytes=512,
+            )
+
+        if not (shutil.which('pdftoppm') and shutil.which('tesseract')):
+            self.skipTest('pdftoppm or tesseract not available')
+
+        # Build a 2-page PDF where page 2 has an oversized 50000x50000 pt MediaBox.
+        objs = [
+            b'1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n',
+            b'2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n',
+            b'3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R '
+            b'/Resources << /Font << /F1 6 0 R >> >> >> endobj\n',
+            b'4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 50000 50000] /Contents 5 0 R '
+            b'/Resources << /Font << /F1 6 0 R >> >> >> endobj\n',
+        ]
+        stream = b'BT /F1 24 Tf 72 700 Td (Hello OmaScope OCR) Tj ET'
+        objs.append(f'5 0 obj << /Length {len(stream)} >> stream\n'.encode() + stream + b'\nendstream endobj\n')
+        objs.append(b'6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n')
+        raw_pdf = bytearray(b'%PDF-1.4\n')
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(raw_pdf))
+            raw_pdf.extend(obj)
+        xref = len(raw_pdf)
+        raw_pdf.extend(f'xref\n0 {len(objs) + 1}\n0000000000 65535 f \n'.encode())
+        for off in offsets[1:]:
+            raw_pdf.extend(f'{off:010d} 00000 n \n'.encode())
+        raw_pdf.extend(f'trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+        pdf_path = self.put('scan.pdf', bytes(raw_pdf))
+
+        seen_calls = []
+        real_exec = b._exec
+
+        def spy_exec(argv, budget, **kwargs):
+            seen_calls.append((Path(argv[0]).name, argv, kwargs.get('rlimits'), kwargs.get('max_bytes')))
+            return real_exec(argv, budget, **kwargs)
+
+        with patch.object(b, '_exec', side_effect=spy_exec):
+            res = b.call('readDocument', {'path': str(pdf_path), 'ocr': True, 'pages': '1-2'})
+        self.assertEqual(res['format'], 'pdf')
+        self.assertTrue(res['ocrUsed'])
+        self.assertFalse(res['truncated'])
+        joined = '\n'.join(row['text'] for row in res['lines'])
+        self.assertIn('Hello OmaScope OCR', joined)
+
+        ppm_calls = [item for item in seen_calls if item[0] == 'pdftoppm']
+        self.assertEqual(len(ppm_calls), 2)
+        for _name, argv, rlimits, max_bytes in ppm_calls:
+            self.assertIn('-scale-to', argv)
+            self.assertIn(str(_doc.OCR_MAX_DIM), argv)
+            self.assertIn('-singlefile', argv)
+            self.assertEqual(argv[-1], '-')
+            self.assertEqual(rlimits[resource.RLIMIT_FSIZE], 0)
+            self.assertEqual(rlimits[resource.RLIMIT_AS], _doc.SUBPROCESS_AS_BYTES)
+            self.assertLessEqual(max_bytes, _doc.OCR_PAGE_PNG_BYTES)
+
+        # Exceeding the per-page PNG byte budget fails cleanly without writing temp files.
+        with patch.object(_doc, 'OCR_PAGE_PNG_BYTES', 512):
+            self.error(b.call('readDocument', {'path': str(pdf_path), 'ocr': True, 'pages': '1'}), 'budget_exceeded')
+
 
 if __name__ == '__main__':
     unittest.main()

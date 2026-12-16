@@ -3,9 +3,9 @@
 import io
 import os
 import re
+import resource
 import shutil
-import stat
-import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -13,7 +13,20 @@ DOC_BYTES = 16 * 1024 * 1024
 DOCX_XML_CAP = 4 * 1024 * 1024
 MAX_PDF_PAGES = 20
 MAX_OCR_PAGES = 5
+OCR_MAX_DIM = 1600
+OCR_PAGE_PNG_BYTES = 4 * 1024 * 1024
+OCR_TOTAL_PNG_BYTES = 12 * 1024 * 1024
+SUBPROCESS_AS_BYTES = 512 * 1024 * 1024
+SUBPROCESS_CPU_SECONDS = 8
+_DOC_RLIMITS = {
+    resource.RLIMIT_AS: SUBPROCESS_AS_BYTES,
+    resource.RLIMIT_FSIZE: 0,
+    resource.RLIMIT_CPU: SUBPROCESS_CPU_SECONDS,
+    resource.RLIMIT_CORE: 0,
+}
+_DOC_ENV = {'OMP_THREAD_LIMIT': '1'}
 _PAGE_RANGE = re.compile(r'^(\d{1,4})(?:-(\d{1,4}))?$')
+_PDF_PAGES_RE = re.compile(r'^Pages:\s*(\d+)\s*$', re.MULTILINE)
 _IMAGE_EXTS = frozenset(('png', 'jpg', 'jpeg', 'webp', 'tif', 'tiff', 'bmp'))
 
 
@@ -66,11 +79,26 @@ def _extract_docx(data, fail):
     return '\n'.join(lines)
 
 
-def _run_memfd(argv, data, budget, exec_fn, ok=(0,)):
+def _run_memfd(argv, data, budget, exec_fn, ok=(0,), *, max_bytes=None):
     with os.fdopen(os.memfd_create('omascope-doc', os.MFD_CLOEXEC), 'w+b') as mem:
         mem.write(data)
         mem.seek(0)
-        return exec_fn(argv, budget, stdin=mem, ok=ok)
+        return exec_fn(
+            argv, budget, stdin=mem, ok=ok,
+            max_bytes=max_bytes, rlimits=_DOC_RLIMITS, extra_env=_DOC_ENV,
+        )
+
+
+def _pdf_page_count(data, budget, b):
+    pdfinfo = shutil.which('pdfinfo')
+    if not pdfinfo:
+        return None
+    try:
+        raw = _run_memfd([os.path.abspath(pdfinfo), '-'], data, budget, b._exec)
+    except b._RequestError:
+        return None
+    match = _PDF_PAGES_RE.search(raw.decode('utf-8', errors='replace'))
+    return int(match.group(1)) if match else None
 
 
 def _extract_pdf_text(data, first, last, budget, b):
@@ -89,27 +117,48 @@ def _ocr_pdf(data, first, last, budget, b):
     tesseract = shutil.which('tesseract')
     if not pdftoppm or not tesseract:
         b._fail('tool_unavailable', 'PDF OCR requires pdftoppm and tesseract on PATH.')
-    capped_last = min(last, first + MAX_OCR_PAGES - 1)
+    total_pages = _pdf_page_count(data, budget, b)
+    effective_last = min(last, total_pages) if total_pages is not None else last
+    if effective_last < first:
+        return '', False
+    capped_last = min(effective_last, first + MAX_OCR_PAGES - 1)
+    truncated = capped_last < effective_last
     pages_text = []
-    with tempfile.TemporaryDirectory(prefix='omascope-ocr-') as tmpdir:
-        prefix = os.path.join(tmpdir, 'page')
-        _run_memfd(
-            [os.path.abspath(pdftoppm), '-png', '-r', '150', '-f', str(first), '-l', str(capped_last), '-', prefix],
-            data, budget, b._exec,
-        )
-        pngs = sorted(
-            os.path.join(tmpdir, name) for name in os.listdir(tmpdir) if name.endswith('.png')
-        )
-        for idx, png in enumerate(pngs, first):
+    remaining_png = OCR_TOTAL_PNG_BYTES
+    pdftoppm_abs = os.path.abspath(pdftoppm)
+    tesseract_abs = os.path.abspath(tesseract)
+    for page in range(first, capped_last + 1):
+        try:
             budget.remaining()
-            with open(png, 'rb') as img_file:
-                img_bytes = img_file.read(8 * 1024 * 1024)
-            out = _run_memfd(
-                [os.path.abspath(tesseract), 'stdin', 'stdout', '-l', 'eng', '--psm', '6'],
-                img_bytes, budget, b._exec,
+            if remaining_png <= 0:
+                truncated = True
+                break
+            # Stream one dimension-bounded PNG directly via stdout with RLIMIT_FSIZE=0
+            # so no temporary raster files ever touch disk and huge MediaBoxes cannot OOM.
+            png_bytes = _run_memfd(
+                [
+                    pdftoppm_abs, '-png', '-singlefile',
+                    '-scale-to', str(OCR_MAX_DIM),
+                    '-f', str(page), '-l', str(page), '-',
+                ],
+                data, budget, b._exec,
+                ok=(0, 99) if page > first else (0,),
+                max_bytes=min(OCR_PAGE_PNG_BYTES, remaining_png),
             )
-            pages_text.append(f'--- Page {idx} (OCR) ---\n' + out.decode('utf-8', errors='replace').strip())
-    return '\n\n'.join(pages_text), capped_last < last
+            if not png_bytes:
+                break
+            remaining_png -= len(png_bytes)
+            out = _run_memfd(
+                [tesseract_abs, 'stdin', 'stdout', '-l', 'eng', '--psm', '6'],
+                png_bytes, budget, b._exec,
+            )
+            pages_text.append(f'--- Page {page} (OCR) ---\n' + out.decode('utf-8', errors='replace').strip())
+        except b._Stop:
+            if pages_text:
+                truncated = True
+                break
+            raise
+    return '\n\n'.join(pages_text), truncated
 
 
 def _ocr_image(data, budget, b):
@@ -140,8 +189,10 @@ def read_document(policy, roots, home, args, caps, b):
     if ext not in ('pdf', 'docx') and ext not in _IMAGE_EXTS:
         b._fail('unsupported_format', 'readDocument supports pdf, docx, and image OCR files.')
 
-    # Give OCR operations a slightly roomier cooperative budget (still bounded by supervisor wall limit).
-    policy.budget.deadline = max(policy.budget.deadline, policy.budget.deadline + 6.0)
+    # Give OCR operations a bounded cooperative budget (never exceeding +9s from now).
+    if ext == 'pdf' or ext in _IMAGE_EXTS:
+        now = time.monotonic()
+        policy.budget.deadline = min(now + 9.0, max(policy.budget.deadline, now + 6.0))
     try:
         with policy.pin(path) as fd:
             info = os.fstat(fd)
